@@ -14,22 +14,23 @@ import okhttp3.Request
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var btnIso: Button
+
     private var recorder: SlowMoRecorder? = null
     private lateinit var preview: SurfaceView
     private lateinit var btnRec: Button
     private lateinit var btnRotate: Button
     private lateinit var btnFps: Button
+    private lateinit var btnIso: Button
     private lateinit var tvStatus: TextView
-    private var isRecording = false
-    private var cameraReady = false
-    private var surfaceReady = false
-    private var isLandscape = true
-    private val scope = CoroutineScope(Dispatchers.Main)
-    private val server = "http://127.0.0.1:5000"
     private lateinit var seekbarZoom: android.widget.SeekBar
     private lateinit var tvZoom: TextView
+    private var isRecording   = false
+    private var cameraReady   = false
+    private var surfaceReady  = false
+    private var isLandscape   = true
     private var zoomHideJob: Job? = null
+    private val scope = CoroutineScope(Dispatchers.Main)
+    private val server = "http://127.0.0.1:5000"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,9 +62,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<String>,
-        grantResults: IntArray
+        requestCode: Int, permissions: Array<String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.all {
@@ -72,13 +71,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun initUI() {
-        preview   = findViewById(R.id.preview)
-        btnRec    = findViewById(R.id.btn_record)
-        btnRotate = findViewById(R.id.btn_rotate)
-        btnFps    = findViewById(R.id.btn_fps)
-        btnIso = findViewById(R.id.btn_iso)
-        btnIso.setOnClickListener { showIsoSelector() }
-        tvStatus  = findViewById(R.id.tv_status)
+        preview     = findViewById(R.id.preview)
+        btnRec      = findViewById(R.id.btn_record)
+        btnRotate   = findViewById(R.id.btn_rotate)
+        btnFps      = findViewById(R.id.btn_fps)
+        btnIso      = findViewById(R.id.btn_iso)
+        tvStatus    = findViewById(R.id.tv_status)
+        seekbarZoom = findViewById(R.id.seekbar_zoom)
+        tvZoom      = findViewById(R.id.tv_zoom)
 
         btnRotate.setOnClickListener {
             isLandscape = !isLandscape
@@ -88,49 +88,35 @@ class MainActivity : AppCompatActivity() {
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
-        btnFps.setOnClickListener {
-            showFpsSelector()
-        }
-        seekbarZoom = findViewById(R.id.seekbar_zoom)
-        tvZoom      = findViewById(R.id.tv_zoom)
+        btnFps.setOnClickListener { showFpsSelector() }
+        btnIso.setOnClickListener { showIsoSelector() }
 
-// Vérifier le zoom max supporté par le capteur
-        val camManager = getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-        val camId = camManager.cameraIdList.first { id ->
-            camManager.getCameraCharacteristics(id)
-                .get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
-                    android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
-        }
-        val chars   = camManager.getCameraCharacteristics(camId)
-        val maxZoom = 3f
-
-        seekbarZoom.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar, p: Int, fromUser: Boolean) {
-                // Mappe 0-100 sur 1.0x-maxZoom
-                val zoom = 1f + (maxZoom - 1f) * p / 100f
-                val zoomRounded = (zoom * 10).toInt() / 10f
-
-                recorder?.zoomRatio = zoom
-                recorder?.startPreview()  // applique le zoom en temps réel
-
-                // Affiche le niveau de zoom temporairement
-                tvZoom.text = "${zoomRounded}x"
-                tvZoom.visibility = android.view.View.VISIBLE
-
-                // Cache l'overlay après 1.5s
-                zoomHideJob?.cancel()
-                zoomHideJob = scope.launch {
-                    delay(1500)
-                    tvZoom.visibility = android.view.View.INVISIBLE
+        // Zoom slider
+        seekbarZoom.setOnSeekBarChangeListener(
+            object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    sb: android.widget.SeekBar, p: Int, fromUser: Boolean
+                ) {
+                    val zoom = 1f + 2f * p / 100f  // 1x à 3x
+                    val zoomRounded = (zoom * 10).toInt() / 10f
+                    recorder?.zoomRatio = zoom
+                    recorder?.startPreview()
+                    tvZoom.text = "${zoomRounded}x"
+                    tvZoom.visibility = android.view.View.VISIBLE
+                    zoomHideJob?.cancel()
+                    zoomHideJob = scope.launch {
+                        delay(1500)
+                        tvZoom.visibility = android.view.View.INVISIBLE
+                    }
                 }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}
             }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}
-        })
+        )
 
         preview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                holder.setFixedSize(1920, 1080)
+                holder.setFixedSize(1280, 720)
                 surfaceReady = true
                 scope.launch {
                     try {
@@ -142,13 +128,9 @@ class MainActivity : AppCompatActivity() {
                         )
                         recorder!!.openCamera()
                         cameraReady = true
-
-                        // Affiche les FPS disponibles sur le bouton
-                        val modes = recorder!!.availableFpsModes
+                        val modes  = recorder!!.availableFpsModes
                         val maxFps = modes.maxOrNull() ?: 120
-                        btnFps.text = "${maxFps}fps"
-                        android.util.Log.d("TAPSTRAP", "Modes FPS: $modes")
-
+                        btnFps.text = "${maxFps}fps 1080p"
                         pollServerState()
                     } catch (e: Exception) {
                         tvStatus.text = "Erreur camera: ${e.message}"
@@ -176,6 +158,38 @@ class MainActivity : AppCompatActivity() {
             if (!isRecording) startManualRec() else stopManualRec()
         }
     }
+
+    private fun showFpsSelector() {
+        val modes = recorder?.availableFpsModes ?: return
+        if (modes.isEmpty()) return
+
+        val options = mutableListOf<Triple<String, Int, Pair<Int, Int>>>()
+        modes.forEach { fps ->
+            when {
+                fps <= 30  -> options.add(Triple("${fps}fps — 1080p", fps, Pair(1920, 1080)))
+                fps == 120 -> {
+                    options.add(Triple("120fps — 1080p slow-mo", fps, Pair(1920, 1080)))
+                    options.add(Triple("120fps — 720p slow-mo",  fps, Pair(1280, 720)))
+                }
+                fps == 240 -> {
+                    options.add(Triple("240fps — 1080p slow-mo", fps, Pair(1920, 1080)))
+                    options.add(Triple("240fps — 720p slow-mo",  fps, Pair(1280, 720)))
+                }
+            }
+        }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Mode d'enregistrement")
+            .setItems(options.map { it.first }.toTypedArray()) { _, index ->
+                val (label, fps, res) = options[index]
+                recorder?.setFps(fps)
+                recorder?.setResolution(res.first, res.second)
+                btnFps.text = "${fps}fps ${res.second}p"
+                android.util.Log.d("TAPSTRAP", "Mode: $label")
+            }
+            .show()
+    }
+
     private fun showIsoSelector() {
         val rec = recorder ?: return
 
@@ -209,20 +223,23 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 16)
         }
 
-        // Boutons de mode
         val btnDefault = android.widget.Button(this).apply {
             text = "Défaut système"
             setBackgroundColor(
                 if (rec.isoMode == "default") 0xFF4fffb0.toInt() else 0xFF223344.toInt()
             )
-            setTextColor(if (rec.isoMode == "default") 0xFF0d0f14.toInt() else 0xFFffffff.toInt())
+            setTextColor(
+                if (rec.isoMode == "default") 0xFF0d0f14.toInt() else 0xFFffffff.toInt()
+            )
         }
         val btnAutoCalc = android.widget.Button(this).apply {
             text = "Auto (calcul preview)"
             setBackgroundColor(
                 if (rec.isoMode == "auto") 0xFF4fffb0.toInt() else 0xFF223344.toInt()
             )
-            setTextColor(if (rec.isoMode == "auto") 0xFF0d0f14.toInt() else 0xFFffffff.toInt())
+            setTextColor(
+                if (rec.isoMode == "auto") 0xFF0d0f14.toInt() else 0xFFffffff.toInt()
+            )
         }
 
         val tvSliderLabel = android.widget.TextView(this).apply {
@@ -244,11 +261,12 @@ class MainActivity : AppCompatActivity() {
             progress = ((rec.manualIso - isoMin).toFloat() / (isoMax - isoMin) * 100)
                 .toInt().coerceIn(0, 100)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: android.widget.SeekBar, p: Int, fromUser: Boolean) {
+                override fun onProgressChanged(
+                    sb: android.widget.SeekBar, p: Int, fromUser: Boolean
+                ) {
                     val iso = (isoMin + (isoMax - isoMin) * p / 100f).toInt()
                     rec.manualIso = iso
                     tvIsoValue.text = "ISO: $iso"
-                    // Active le mode manuel automatiquement quand on bouge le slider
                     rec.isoMode = "manual"
                     tvMode.text = "ISO manuel: $iso"
                     btnDefault.setBackgroundColor(0xFF223344.toInt())
@@ -307,46 +325,15 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Annuler", null)
             .show()
     }
-    private fun showFpsSelector() {
-        val modes = recorder?.availableFpsModes ?: return
-        if (modes.isEmpty()) return
-
-        // Options disponibles selon ce que le capteur supporte
-        val options = mutableListOf<Triple<String, Int, Pair<Int,Int>>>()
-        modes.forEach { fps ->
-            when {
-                fps <= 30  -> options.add(Triple("${fps}fps — 1080p", fps, Pair(1920, 1080)))
-                fps == 120 -> {
-                    options.add(Triple("120fps — 1080p slow-mo", fps, Pair(1920, 1080)))
-                    options.add(Triple("120fps — 720p slow-mo",  fps, Pair(1280, 720)))
-                }
-                fps == 240 -> {
-                    options.add(Triple("240fps — 1080p slow-mo", fps, Pair(1920, 1080)))
-                    options.add(Triple("240fps — 720p slow-mo",  fps, Pair(1280, 720)))
-                }
-            }
-        }
-
-        val labels = options.map { it.first }.toTypedArray()
-
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Mode d'enregistrement")
-            .setItems(labels) { _, index ->
-                val (label, fps, res) = options[index]
-                recorder?.setFps(fps)
-                recorder?.setResolution(res.first, res.second)
-                btnFps.text = "${fps}fps ${res.second}p"
-                android.util.Log.d("TAPSTRAP", "Mode choisi: $label")
-            }
-            .show()
-    }
 
     private suspend fun pollServerState() {
-        var wasRecording = false
-        val client = OkHttpClient()
+        var wasRecording    = false
+        var startedGesture  = ""
+        var startedRep      = 0
+        val client          = OkHttpClient()
 
         while (true) {
-            delay(20)
+            delay(200)
             try {
                 val body = withContext(Dispatchers.IO) {
                     client.newCall(
@@ -364,28 +351,31 @@ class MainActivity : AppCompatActivity() {
                     !cameraReady                     -> "Camera en init..."
                     phase == "idle"                  -> "En attente de participant..."
                     phase == "ready" && !isRecording -> "Pret: $gesture rep${rep + 1}"
-                    phase == "countdown"             -> "Countdown: ${countdown}s"
+                    phase == "countdown"             -> "Countdown: ${countdown}s — REC"
                     phase == "recording"             -> "REC: $gesture rep${rep + 1}"
                     phase == "done"                  -> "Session terminee"
                     else                             -> phase
                 }
 
                 if (phase == "countdown" && !wasRecording && !isRecording && cameraReady) {
-                    wasRecording = true
-                    isRecording  = true
-                    btnRec.text  = "Stop"
-                    recorder!!.startRecording(gesture)
-                    android.util.Log.d("TAPSTRAP", "START: $gesture rep${rep}")
+                    wasRecording   = true
+                    isRecording    = true
+                    startedGesture = gesture
+                    startedRep     = rep
+                    btnRec.text    = "Stop"
+                    recorder!!.startRecording(startedGesture)
+                    android.util.Log.d("TAPSTRAP", "START: $startedGesture rep${startedRep + 1}")
 
-
-                }else if (phase == "ready" && wasRecording) {
+                } else if (phase == "ready" && wasRecording) {
                     wasRecording = false
                     delay(1000)
-                    val ok = recorder!!.stopAndUpload(gesture, rep)
+                    val ok = recorder!!.stopAndUpload(startedGesture, startedRep)
                     isRecording = false
                     btnRec.text = "Rec"
-                    tvStatus.text = if (ok) "OK: $gesture rep${rep + 1}" else "Erreur upload"
-                    android.util.Log.d("TAPSTRAP", "STOP: ok=$ok")
+                    tvStatus.text = if (ok) "OK: $startedGesture rep${startedRep + 1}"
+                    else "Erreur upload"
+                    android.util.Log.d("TAPSTRAP",
+                        "STOP: $startedGesture rep${startedRep + 1} ok=$ok")
                 }
 
             } catch (e: Exception) {
@@ -404,7 +394,7 @@ class MainActivity : AppCompatActivity() {
         isRecording = true
         btnRec.text = "Stop"
         tvStatus.text = "REC manuel..."
-        recorder!!.startRecording("manual")
+        scope.launch { recorder!!.startRecording("manual") }
     }
 
     private fun stopManualRec() {
@@ -415,7 +405,6 @@ class MainActivity : AppCompatActivity() {
             tvStatus.text = if (ok) "OK" else "Erreur upload"
         }
     }
-
 
     override fun onDestroy() {
         super.onDestroy()

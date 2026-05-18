@@ -3,7 +3,6 @@ package com.tapstrap.camera
 import android.content.ContentValues
 import android.content.Context
 import android.hardware.camera2.*
-import android.hardware.camera2.params.SessionConfiguration
 import android.media.MediaRecorder
 import android.net.Uri
 import android.provider.MediaStore
@@ -12,12 +11,14 @@ import android.util.Size
 import android.view.Surface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.coroutines.resume
 
 class SlowMoRecorder(
     private val context: Context,
@@ -25,31 +26,26 @@ class SlowMoRecorder(
     private val previewSurface: Surface,
     private val serverUrl: String
 ) {
-
-    var manualExposure: Long = -1L  // -1 = auto calculé
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var recorder: MediaRecorder? = null
-    var isoMode: String = "default"  // "default", "auto", "manual"
-    var manualIso: Int = 800
     private var recorderSurface: Surface? = null
     private var isRecorderStarted = false
     private var lastUri: Uri? = null
     private var lastExposureTime: Long = 0L
     private var lastSensitivity: Int = 0
+    private var lockedFocusDistance: Float = 0f
     private var isHighSpeed = false
-    var zoomRatio: Float = 1.0f
 
-    var currentFps: Int = 30
+    var currentFps: Int = 120
     var currentWidth: Int = 1920
     var currentHeight: Int = 1080
+    var zoomRatio: Float = 1.0f
+    var isoMode: String = "default"
+    var manualIso: Int = 800
     val availableFpsModes = mutableListOf<Int>()
 
-    // Résolutions supportées en HighSpeed
-    private val highSpeedSizes = mutableListOf<Size>()
-
     suspend fun openCamera() {
-        // Logger et collecter tous les modes
         cameraManager.cameraIdList.forEach { id ->
             val chars   = cameraManager.getCameraCharacteristics(id)
             val facing  = chars.get(CameraCharacteristics.LENS_FACING)
@@ -62,7 +58,6 @@ class SlowMoRecorder(
                 "ID=$id facing=$facing maxFps=$maxFps HS=${hsSizes?.toList()} hsFps=${hsFps?.toList()}")
         }
 
-        // Prend la caméra arrière (ID=0)
         val camId = cameraManager.cameraIdList.first { id ->
             cameraManager.getCameraCharacteristics(id)
                 .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
@@ -72,29 +67,23 @@ class SlowMoRecorder(
         val configs = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
 
-        // Collecte FPS normaux
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        android.util.Log.d("TAPSTRAP_ISO", "ISO range: $isoRange")
+
         availableFpsModes.clear()
         fpsRanges?.forEach { range ->
             if (range.lower == range.upper && !availableFpsModes.contains(range.upper)) {
                 availableFpsModes.add(range.upper)
             }
         }
-
-        // Collecte FPS HighSpeed
-        highSpeedSizes.clear()
-        configs?.highSpeedVideoSizes?.forEach { size ->
-            highSpeedSizes.add(size)
-        }
         configs?.highSpeedVideoFpsRanges?.forEach { range ->
             if (range.lower == range.upper && !availableFpsModes.contains(range.upper)) {
                 availableFpsModes.add(range.upper)
             }
         }
-
         availableFpsModes.sort()
         android.util.Log.d("TAPSTRAP_FPS", "Modes disponibles: $availableFpsModes")
 
-        // Par défaut 120fps
         setFps(120)
         setResolution(1920, 1080)
 
@@ -116,9 +105,7 @@ class SlowMoRecorder(
                         cameraDevice = null
                     }
                 }, null)
-            } catch (e: SecurityException) {
-                throw e
-            }
+            } catch (e: SecurityException) { throw e }
         }
 
         var waited = 0
@@ -127,14 +114,13 @@ class SlowMoRecorder(
             waited += 100
         }
         if (cameraDevice == null) throw Exception("Camera timeout")
-
         startPreview()
     }
 
     fun setFps(fps: Int) {
-        currentFps    = fps
-        isHighSpeed   = fps >= 120
-        android.util.Log.d("TAPSTRAP", "Mode: ${fps}fps ${currentWidth}x${currentHeight} highSpeed=$isHighSpeed")
+        currentFps  = fps
+        isHighSpeed = fps >= 120
+        android.util.Log.d("TAPSTRAP", "FPS: $fps highSpeed=$isHighSpeed")
     }
 
     fun setResolution(width: Int, height: Int) {
@@ -142,30 +128,27 @@ class SlowMoRecorder(
         currentHeight = height
         android.util.Log.d("TAPSTRAP", "Resolution: ${width}x${height}")
     }
+
     fun startPreview() {
         val cam = cameraDevice ?: return
         session?.close()
         session = null
 
-        // La preview tourne toujours en mode normal (30fps)
         cam.createCaptureSession(
             listOf(previewSurface),
-
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
                     try {
                         val req = cam.createCaptureRequest(
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
-                            // set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                             CameraDevice.TEMPLATE_PREVIEW
                         ).apply {
                             addTarget(previewSurface)
+                            // Preview : AF continu pour pouvoir vérifier la mise au point
                             set(CaptureRequest.CONTROL_AF_MODE,
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_MODE,
                                 CaptureRequest.CONTROL_AE_MODE_ON)
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                         }
 
@@ -179,6 +162,8 @@ class SlowMoRecorder(
                                     ?.let { lastExposureTime = it }
                                 result.get(CaptureResult.SENSOR_SENSITIVITY)
                                     ?.let { lastSensitivity = it }
+                                result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                                    ?.let { lockedFocusDistance = it }
                             }
                         }
 
@@ -195,11 +180,61 @@ class SlowMoRecorder(
         )
     }
 
-    fun startRecording(gestureName: String) {
+    // ── Lock focus et attendre confirmation ──────────────────────────────
+    private suspend fun lockFocusAndWait(): Float {
+        val currentSession = session ?: return lockedFocusDistance
+        val cam = cameraDevice ?: return lockedFocusDistance
+
+        return suspendCancellableCoroutine { cont ->
+            try {
+                val lockReq = cam.createCaptureRequest(
+                    CameraDevice.TEMPLATE_PREVIEW
+                ).apply {
+                    addTarget(previewSurface)
+                    set(CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    set(CaptureRequest.CONTROL_AF_TRIGGER,
+                        CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
+                }
+
+                currentSession.capture(lockReq.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            s: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            val distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: lockedFocusDistance
+                            lockedFocusDistance = distance
+                            android.util.Log.d("TAPSTRAP", "Focus locked: $distance")
+                            if (cont.isActive) cont.resume(distance)
+                        }
+                        override fun onCaptureFailed(
+                            s: CameraCaptureSession,
+                            request: CaptureRequest,
+                            failure: CaptureFailure
+                        ) {
+                            android.util.Log.w("TAPSTRAP", "Focus lock failed, using last: $lockedFocusDistance")
+                            if (cont.isActive) cont.resume(lockedFocusDistance)
+                        }
+                    }, null)
+            } catch (e: Exception) {
+                android.util.Log.w("TAPSTRAP", "lockFocus exception: ${e.message}")
+                if (cont.isActive) cont.resume(lockedFocusDistance)
+            }
+        }
+    }
+
+    suspend fun startRecording(gestureName: String) {
         if (cameraDevice == null) {
             android.util.Log.e("TAPSTRAP", "Camera pas prete")
             return
         }
+
+        // ── Lock focus et attendre la réponse avant de démarrer ─────────
+        val focusDistance = lockFocusAndWait()
+        android.util.Log.d("TAPSTRAP", "Démarrage enregistrement avec focus=$focusDistance")
 
         isRecorderStarted = false
         lastUri           = null
@@ -249,11 +284,7 @@ class SlowMoRecorder(
         session?.close()
         session = null
 
-        if (isHighSpeed) {
-            startHighSpeedSession()
-        } else {
-            startNormalSession()
-        }
+        if (isHighSpeed) startHighSpeedSession() else startNormalSession()
     }
 
     private fun startNormalSession() {
@@ -268,13 +299,14 @@ class SlowMoRecorder(
                         ).apply {
                             addTarget(previewSurface)
                             addTarget(recorderSurface!!)
+                            // Focus gelé à la distance capturée
                             set(CaptureRequest.CONTROL_AF_MODE,
-                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                CaptureRequest.CONTROL_AF_MODE_OFF)
+                            set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDistance)
                             set(CaptureRequest.CONTROL_AE_MODE,
                                 CaptureRequest.CONTROL_AE_MODE_ON)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                                 Range(currentFps, currentFps))
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                         }
                         s.setRepeatingRequest(req.build(), null, null)
@@ -303,28 +335,24 @@ class SlowMoRecorder(
 
         when (isoMode) {
             "default" -> {
-                // Laisse le driver gérer — on met juste le FPS range
-                exposureNs = maxExposureNs
-                isoFinal   = 800  // valeur ignorée car on reste en AE auto
+                exposureNs        = maxExposureNs
+                isoFinal          = 800
                 useManualExposure = false
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode DEFAUT — driver gère l'expo")
             }
             "auto" -> {
-                // Calcule depuis la preview
                 val ratio  = if (lastExposureTime > 0)
                     lastExposureTime.toFloat() / maxExposureNs else 4f
                 val isoBase = if (lastSensitivity > 0) lastSensitivity else 400
-                exposureNs = maxExposureNs
-                isoFinal   = (isoBase * ratio * 1.3f).toInt().coerceIn(100, 12800)
+                exposureNs        = maxExposureNs
+                isoFinal          = (isoBase * ratio * 1.3f).toInt().coerceIn(100, 12800)
                 useManualExposure = true
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode AUTO isoFinal=$isoFinal")
+                android.util.Log.d("TAPSTRAP_EXPO", "AUTO isoFinal=$isoFinal")
             }
             else -> {
-                // Manuel
-                exposureNs = maxExposureNs
-                isoFinal   = manualIso
+                exposureNs        = maxExposureNs
+                isoFinal          = manualIso
                 useManualExposure = true
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode MANUEL iso=$isoFinal")
+                android.util.Log.d("TAPSTRAP_EXPO", "MANUEL iso=$isoFinal")
             }
         }
 
@@ -342,9 +370,13 @@ class SlowMoRecorder(
                             addTarget(recorderSurface!!)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                                 Range(currentFps, currentFps))
+                            // Focus gelé
+                            set(CaptureRequest.CONTROL_AF_MODE,
+                                CaptureRequest.CONTROL_AF_MODE_OFF)
+                            set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDistance)
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
 
                             if (useManualExposure) {
-                                // Exposition manuelle
                                 set(CaptureRequest.CONTROL_AE_MODE,
                                     CaptureRequest.CONTROL_AE_MODE_OFF)
                                 set(CaptureRequest.CONTROL_MODE,
@@ -352,7 +384,6 @@ class SlowMoRecorder(
                                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
                                 set(CaptureRequest.SENSOR_SENSITIVITY, isoFinal)
                             } else {
-                                // Laisse le driver gérer
                                 set(CaptureRequest.CONTROL_AE_MODE,
                                     CaptureRequest.CONTROL_AE_MODE_ON)
                                 set(CaptureRequest.CONTROL_MODE,
@@ -398,8 +429,8 @@ class SlowMoRecorder(
         }
 
         recorder?.release()
-        recorder        = null
-        recorderSurface = null
+        recorder          = null
+        recorderSurface   = null
         isRecorderStarted = false
 
         startPreview()
@@ -413,7 +444,7 @@ class SlowMoRecorder(
                 stream.close()
 
                 val ts       = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val filename = "tapstrap_${gestureName}_rep${rep}_${currentFps}fps_${ts}.mp4"
+                val filename = "tapstrap_${gestureName}_rep${rep + 1}_${currentFps}fps_${ts}.mp4"
 
                 val body = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
