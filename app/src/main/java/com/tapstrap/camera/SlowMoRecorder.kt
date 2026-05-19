@@ -35,8 +35,9 @@ class SlowMoRecorder(
     private var lastSensitivity: Int = 0
     private var lockedFocusDistance: Float = 0f
     private var isHighSpeed = false
-    private var lslCamStart: Double = 0.0
-    private var lslCamStop: Double = 0.0
+    private var lslCamStart: Double = 0.0      // t1 via System.nanoTime() → LSL
+    private var lslCamStartHw: Double = 0.0    // t1 via timestamp hardware capteur → LSL
+    private var lslCamStop: Double = 0.0       // t4 via System.nanoTime() → LSL
 
     // ── Clock sync ────────────────────────────────────────────────────────────
     // offset tel que :  local_clock_flask ≈ System.nanoTime()/1e9 + lslOffset
@@ -301,49 +302,77 @@ class SlowMoRecorder(
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    //  Callback première frame
+    //  Callback première frame — DOUBLE TIMESTAMP
     //
-    //  onCaptureStarted est déclenché par le driver dès que le capteur
-    //  commence à exposer la frame → moment le plus proche de la première
-    //  frame réellement encodée dans la vidéo.
+    //  Deux timestamps sont capturés simultanément :
     //
-    //  System.nanoTime() est converti en LSL via lslOffset mesuré par
-    //  syncLslClock() → directement comparable à local_clock() Flask.
+    //  1. timestamp (hardware) : fourni par le driver camera2 au moment EXACT
+    //     où le capteur commence à exposer la frame. C'est l'horodatage le plus
+    //     précis possible, non affecté par la latence CPU.
+    //     Horloge : CLOCK_BOOTTIME (nanosecondes depuis le boot Android).
+    //
+    //  2. System.nanoTime() (software) : horloge CLOCK_MONOTONIC capturée
+    //     juste après — quelques microsecondes de lag CPU en plus.
+    //     Utilisée pour la conversion LSL car c'est l'horloge de référence
+    //     du syncLslClock() (NTP simplifié Android↔Flask).
+    //
+    //  Sur la plupart des appareils Android récents, BOOTTIME ≈ MONOTONIC
+    //  (différence = temps de veille accumulé, souvent nulle pendant l'expé).
+    //  Le hw_lag_us dans les logs te permet de vérifier ça empiriquement.
+    //
+    //  lslCamStart    = t1 via System.nanoTime() → directement comparable à LSL
+    //  lslCamStartHw  = t1 via timestamp hardware → plus précis physiquement,
+    //                   mais nécessite de vérifier que hw_lag est stable
     // ────────────────────────────────────────────────────────────────────────
     private val firstFrameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureStarted(
             session: CameraCaptureSession,
             request: CaptureRequest,
-            timestamp: Long,
+            timestamp: Long,      // horloge hardware capteur (BOOTTIME)
             frameNumber: Long
         ) {
             if (!firstFrameCaptured && isRecorderStarted) {
                 firstFrameCaptured = true
 
-                val nanoNow  = System.nanoTime()
-                val lslNow   = nanoToLsl(nanoNow)  // ← même horloge que local_clock() Flask
-                lslCamStart  = lslNow
+                // ── 1. Timestamp software (MONOTONIC) → conversion LSL ──────
+                val nanoNow   = System.nanoTime()
+                val lslNow    = nanoToLsl(nanoNow)
+                lslCamStart   = lslNow
 
+                // ── 2. Timestamp hardware (BOOTTIME) → conversion LSL ───────
+                // Même lslOffset car sur quasi tous les devices modernes
+                // BOOTTIME = MONOTONIC pendant une session (pas de veille).
+                // Si jamais l'écart hw_lag_us est > ~500µs de façon constante,
+                // il faut mesurer l'offset BOOTTIME séparément.
+                val lslHw      = nanoToLsl(timestamp)
+                lslCamStartHw  = lslHw
+
+                // ── Diagnostic : lag entre les deux horloges ─────────────────
+                val hwLagUs = (nanoNow - timestamp) / 1_000L   // microsecondes
                 android.util.Log.d(
                     "TAPSTRAP_LSL",
-                    "🎬 PREMIÈRE FRAME  t1_lsl=${"%.6f".format(lslNow)}" +
+                    "🎬 PREMIÈRE FRAME" +
+                            "  t1_sys=${"%.6f".format(lslNow)}" +
+                            "  t1_hw=${"%.6f".format(lslHw)}" +
+                            "  hw_lag_us=${hwLagUs}µs" +
                             "  offset=${"%.6f".format(lslOffset)}" +
                             "  frame#$frameNumber"
                 )
 
-                sendFirstFrameTimestamp(lslNow)
+                sendFirstFrameTimestamp(lslNow, lslHw)
             }
         }
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    //  Envoi HTTP du t1 à Flask (non bloquant)
+    //  Envoi HTTP du t1 (les deux versions) à Flask (non bloquant)
     // ────────────────────────────────────────────────────────────────────────
-    private fun sendFirstFrameTimestamp(lslTimestamp: Double) {
+    private fun sendFirstFrameTimestamp(lslSys: Double, lslHw: Double) {
         Thread {
             try {
                 val body = okhttp3.FormBody.Builder()
-                    .add("lsl_cam_start", "%.9f".format(lslTimestamp))
+                    .add("lsl_cam_start",    "%.9f".format(lslSys))
+                    .add("lsl_cam_start_hw", "%.9f".format(lslHw))
                     .build()
                 OkHttpClient().newCall(
                     Request.Builder()
@@ -352,11 +381,13 @@ class SlowMoRecorder(
                         .build()
                 ).execute().close()
                 android.util.Log.d("TAPSTRAP_LSL",
-                    "✓ first_frame_ts envoyé: ${"%.6f".format(lslTimestamp)}")
+                    "✓ first_frame_ts envoyé: sys=${"%.6f".format(lslSys)}" +
+                            "  hw=${"%.6f".format(lslHw)}")
             } catch (e: Exception) {
                 android.util.Log.e("TAPSTRAP_LSL",
                     "✗ sendFirstFrameTs error: ${e.message}")
-                // lslCamStart est à jour localement → sera envoyé dans stopAndUpload()
+                // lslCamStart et lslCamStartHw sont à jour localement
+                // → seront envoyés dans stopAndUpload()
             }
         }.start()
     }
@@ -374,6 +405,7 @@ class SlowMoRecorder(
         lastUri            = null
         recorderSurface    = null
         lslCamStart        = 0.0   // sera écrasé par firstFrameCallback
+        lslCamStartHw      = 0.0
         lslCamStop         = 0.0
 
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -583,14 +615,17 @@ class SlowMoRecorder(
                     .addFormDataPart("gesture", gestureName)
                     .addFormDataPart("rep", (rep + 1).toString())
                     .addFormDataPart("fps", currentFps.toString())
-                    // t1 = timestamp LSL de la première frame (même horloge que Flask)
-                    .addFormDataPart("lsl_cam_start", "%.9f".format(lslCamStart))
-                    // t4 = timestamp LSL du stop (même horloge que Flask)
-                    .addFormDataPart("lsl_cam_stop",  "%.9f".format(lslCamStop))
+                    // t1_sys = timestamp LSL via System.nanoTime() (horloge de référence LSL sync)
+                    .addFormDataPart("lsl_cam_start",    "%.9f".format(lslCamStart))
+                    // t1_hw  = timestamp LSL via hardware capteur (plus précis physiquement)
+                    .addFormDataPart("lsl_cam_start_hw", "%.9f".format(lslCamStartHw))
+                    // t4     = timestamp LSL du stop
+                    .addFormDataPart("lsl_cam_stop",     "%.9f".format(lslCamStop))
                     .build()
 
                 android.util.Log.d("TAPSTRAP_LSL",
-                    "upload t1=${"%.6f".format(lslCamStart)}" +
+                    "upload t1_sys=${"%.6f".format(lslCamStart)}" +
+                            "  t1_hw=${"%.6f".format(lslCamStartHw)}" +
                             "  t4=${"%.6f".format(lslCamStop)}")
 
                 val resp = OkHttpClient().newCall(
