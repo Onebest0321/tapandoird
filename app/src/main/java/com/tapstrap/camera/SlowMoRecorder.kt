@@ -3,21 +3,21 @@ package com.tapstrap.camera
 import android.content.ContentValues
 import android.content.Context
 import android.hardware.camera2.*
-import android.hardware.camera2.params.SessionConfiguration
 import android.media.MediaRecorder
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Range
-import android.util.Size
 import android.view.Surface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.coroutines.resume
 
 class SlowMoRecorder(
     private val context: Context,
@@ -25,76 +25,153 @@ class SlowMoRecorder(
     private val previewSurface: Surface,
     private val serverUrl: String
 ) {
-
-    var manualExposure: Long = -1L  // -1 = auto calculé
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var recorder: MediaRecorder? = null
-    var isoMode: String = "default"  // "default", "auto", "manual"
-    var manualIso: Int = 800
     private var recorderSurface: Surface? = null
     private var isRecorderStarted = false
     private var lastUri: Uri? = null
     private var lastExposureTime: Long = 0L
     private var lastSensitivity: Int = 0
+    private var lockedFocusDistance: Float = 0f
     private var isHighSpeed = false
-    var zoomRatio: Float = 1.0f
+    private var lslCamStart: Double = 0.0
+    private var lslCamStop: Double = 0.0
 
-    var currentFps: Int = 30
+    // ── Clock sync ────────────────────────────────────────────────────────────
+    // offset tel que :  local_clock_flask ≈ System.nanoTime()/1e9 + lslOffset
+    // Mis à jour par syncLslClock() appelé depuis MainActivity au démarrage
+    // puis périodiquement.
+    @Volatile var lslOffset: Double = 0.0
+    @Volatile var lslSynced: Boolean = false
+
+    // ── Première frame ────────────────────────────────────────────────────────
+    @Volatile private var firstFrameCaptured = false
+
+    var currentFps: Int = 120
     var currentWidth: Int = 1920
     var currentHeight: Int = 1080
+    var zoomRatio: Float = 1.0f
+    var isoMode: String = "default"
+    var manualIso: Int = 800
     val availableFpsModes = mutableListOf<Int>()
 
-    // Résolutions supportées en HighSpeed
-    private val highSpeedSizes = mutableListOf<Size>()
+    // ────────────────────────────────────────────────────────────────────────
+    //  Conversion horloge Android → LSL Flask
+    //
+    //  System.nanoTime() est en nanosecondes depuis le boot Android.
+    //  local_clock() Flask est en secondes depuis le boot du PC.
+    //  Ces deux epochs sont différentes → on ne peut pas les comparer
+    //  directement. syncLslClock() mesure l'offset via un aller-retour HTTP.
+    // ────────────────────────────────────────────────────────────────────────
+    fun nanoToLsl(nanoTime: Long): Double = nanoTime / 1_000_000_000.0 + lslOffset
 
+    // ────────────────────────────────────────────────────────────────────────
+    //  syncLslClock — à appeler au démarrage et périodiquement
+    //
+    //  Protocole (Network Time Protocol simplifié) :
+    //    1. t_send  = System.nanoTime()   avant la requête HTTP
+    //    2. GET /api/lsl_sync
+    //    3. t_recv  = System.nanoTime()   après la réponse
+    //    4. t_flask = valeur JSON reçue   (local_clock() Flask)
+    //    5. rtt     = (t_recv - t_send) / 1e9
+    //    6. t_mid   = t_send/1e9 + rtt/2  ← moment estimé côté Android
+    //    7. offset  = t_flask - t_mid
+    //
+    //  On fait N mesures et on garde celle avec le RTT le plus faible
+    //  (= moins de jitter réseau) pour avoir l'offset le plus précis.
+    // ────────────────────────────────────────────────────────────────────────
+    suspend fun syncLslClock(samples: Int = 10) = withContext(Dispatchers.IO) {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        var bestRtt    = Double.MAX_VALUE
+        var bestOffset = 0.0
+
+        repeat(samples) {
+            try {
+                val tSendNano = System.nanoTime()
+
+                val resp = client.newCall(
+                    Request.Builder()
+                        .url("$serverUrl/api/lsl_sync")
+                        .get()
+                        .build()
+                ).execute()
+
+                val tRecvNano = System.nanoTime()
+
+                val body   = resp.body?.string() ?: return@repeat
+                val json   = org.json.JSONObject(body)
+                val tFlask = json.getDouble("lsl_now")
+
+                val rtt    = (tRecvNano - tSendNano) / 1_000_000_000.0
+                val tMid   = tSendNano / 1_000_000_000.0 + rtt / 2.0
+                val offset = tFlask - tMid
+
+                android.util.Log.d("TAPSTRAP_LSL",
+                    "sync sample: rtt=${(rtt * 1000).toInt()}ms  " +
+                            "offset=${"%.6f".format(offset)}")
+
+                if (rtt < bestRtt) {
+                    bestRtt    = rtt
+                    bestOffset = offset
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("TAPSTRAP_LSL", "sync sample failed: ${e.message}")
+            }
+            Thread.sleep(50)
+        }
+
+        if (bestRtt < Double.MAX_VALUE) {
+            lslOffset = bestOffset
+            lslSynced = true
+            android.util.Log.d("TAPSTRAP_LSL",
+                "✓ LSL sync OK — offset=${"%.6f".format(lslOffset)}" +
+                        "  bestRtt=${(bestRtt * 1000).toInt()}ms")
+        } else {
+            android.util.Log.e("TAPSTRAP_LSL",
+                "✗ LSL sync FAILED — toutes les requêtes ont échoué")
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  openCamera
+    // ────────────────────────────────────────────────────────────────────────
     suspend fun openCamera() {
-        // Logger et collecter tous les modes
         cameraManager.cameraIdList.forEach { id ->
             val chars   = cameraManager.getCameraCharacteristics(id)
             val facing  = chars.get(CameraCharacteristics.LENS_FACING)
             val ranges  = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             val maxFps  = ranges?.maxByOrNull { it.upper }?.upper ?: 0
             val configs = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val hsSizes = configs?.highSpeedVideoSizes
-            val hsFps   = configs?.highSpeedVideoFpsRanges
             android.util.Log.d("TAPSTRAP_CAM",
-                "ID=$id facing=$facing maxFps=$maxFps HS=${hsSizes?.toList()} hsFps=${hsFps?.toList()}")
+                "ID=$id facing=$facing maxFps=$maxFps HS=${configs?.highSpeedVideoSizes?.toList()}")
         }
 
-        // Prend la caméra arrière (ID=0)
         val camId = cameraManager.cameraIdList.first { id ->
             cameraManager.getCameraCharacteristics(id)
                 .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
         }
 
-        val chars   = cameraManager.getCameraCharacteristics(camId)
-        val configs = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val chars     = cameraManager.getCameraCharacteristics(camId)
+        val configs   = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
 
-        // Collecte FPS normaux
         availableFpsModes.clear()
         fpsRanges?.forEach { range ->
-            if (range.lower == range.upper && !availableFpsModes.contains(range.upper)) {
+            if (range.lower == range.upper && !availableFpsModes.contains(range.upper))
                 availableFpsModes.add(range.upper)
-            }
-        }
-
-        // Collecte FPS HighSpeed
-        highSpeedSizes.clear()
-        configs?.highSpeedVideoSizes?.forEach { size ->
-            highSpeedSizes.add(size)
         }
         configs?.highSpeedVideoFpsRanges?.forEach { range ->
-            if (range.lower == range.upper && !availableFpsModes.contains(range.upper)) {
+            if (range.lower == range.upper && !availableFpsModes.contains(range.upper))
                 availableFpsModes.add(range.upper)
-            }
         }
-
         availableFpsModes.sort()
-        android.util.Log.d("TAPSTRAP_FPS", "Modes disponibles: $availableFpsModes")
+        android.util.Log.d("TAPSTRAP_FPS", "Modes: $availableFpsModes")
 
-        // Par défaut 120fps
         setFps(120)
         setResolution(1920, 1080)
 
@@ -103,107 +180,201 @@ class SlowMoRecorder(
                 cameraManager.openCamera(camId, object : CameraDevice.StateCallback() {
                     override fun onOpened(cam: CameraDevice) {
                         cameraDevice = cam
-                        android.util.Log.d("TAPSTRAP", "Camera ouverte OK ID=$camId")
+                        android.util.Log.d("TAPSTRAP", "Camera ouverte OK")
                     }
                     override fun onDisconnected(cam: CameraDevice) {
-                        android.util.Log.w("TAPSTRAP", "Camera deconnectee")
-                        cam.close()
-                        cameraDevice = null
+                        cam.close(); cameraDevice = null
                     }
                     override fun onError(cam: CameraDevice, e: Int) {
-                        android.util.Log.e("TAPSTRAP", "Camera erreur: $e")
-                        cam.close()
-                        cameraDevice = null
+                        cam.close(); cameraDevice = null
                     }
                 }, null)
-            } catch (e: SecurityException) {
-                throw e
-            }
+            } catch (e: SecurityException) { throw e }
         }
 
         var waited = 0
-        while (cameraDevice == null && waited < 3000) {
-            delay(100)
-            waited += 100
-        }
+        while (cameraDevice == null && waited < 3000) { delay(100); waited += 100 }
         if (cameraDevice == null) throw Exception("Camera timeout")
-
         startPreview()
     }
 
+    // ────────────────────────────────────────────────────────────────────────
+    //  Setters
+    // ────────────────────────────────────────────────────────────────────────
     fun setFps(fps: Int) {
-        currentFps    = fps
-        isHighSpeed   = fps >= 120
-        android.util.Log.d("TAPSTRAP", "Mode: ${fps}fps ${currentWidth}x${currentHeight} highSpeed=$isHighSpeed")
+        currentFps  = fps
+        isHighSpeed = fps >= 120
     }
 
     fun setResolution(width: Int, height: Int) {
         currentWidth  = width
         currentHeight = height
-        android.util.Log.d("TAPSTRAP", "Resolution: ${width}x${height}")
     }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  Preview
+    // ────────────────────────────────────────────────────────────────────────
     fun startPreview() {
         val cam = cameraDevice ?: return
         session?.close()
         session = null
 
-        // La preview tourne toujours en mode normal (30fps)
         cam.createCaptureSession(
             listOf(previewSurface),
-
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
                     try {
-                        val req = cam.createCaptureRequest(
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
-                            // set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
-                            CameraDevice.TEMPLATE_PREVIEW
-                        ).apply {
+                        val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             addTarget(previewSurface)
                             set(CaptureRequest.CONTROL_AF_MODE,
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_MODE,
                                 CaptureRequest.CONTROL_AE_MODE_ON)
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                         }
-
-                        val captureCallback = object : CameraCaptureSession.CaptureCallback() {
-                            override fun onCaptureCompleted(
-                                session: CameraCaptureSession,
-                                request: CaptureRequest,
-                                result: TotalCaptureResult
-                            ) {
-                                result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-                                    ?.let { lastExposureTime = it }
-                                result.get(CaptureResult.SENSOR_SENSITIVITY)
-                                    ?.let { lastSensitivity = it }
-                            }
-                        }
-
-                        s.setRepeatingRequest(req.build(), captureCallback, null)
+                        s.setRepeatingRequest(req.build(),
+                            object : CameraCaptureSession.CaptureCallback() {
+                                override fun onCaptureCompleted(
+                                    s: CameraCaptureSession,
+                                    r: CaptureRequest,
+                                    result: TotalCaptureResult
+                                ) {
+                                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                        ?.let { lastExposureTime = it }
+                                    result.get(CaptureResult.SENSOR_SENSITIVITY)
+                                        ?.let { lastSensitivity = it }
+                                    result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                                        ?.let { lockedFocusDistance = it }
+                                }
+                            }, null)
                         android.util.Log.d("TAPSTRAP", "Preview demarree")
                     } catch (e: Exception) {
                         android.util.Log.e("TAPSTRAP", "Preview failed: ${e.message}")
                     }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) {
-                    android.util.Log.e("TAPSTRAP", "Preview config failed")
-                }
+                override fun onConfigureFailed(s: CameraCaptureSession) {}
             }, null
         )
     }
 
-    fun startRecording(gestureName: String) {
-        if (cameraDevice == null) {
-            android.util.Log.e("TAPSTRAP", "Camera pas prete")
-            return
-        }
+    // ────────────────────────────────────────────────────────────────────────
+    //  Lock focus
+    // ────────────────────────────────────────────────────────────────────────
+    private suspend fun lockFocusAndWait(): Float {
+        val currentSession = session ?: return lockedFocusDistance
+        val cam = cameraDevice ?: return lockedFocusDistance
 
-        isRecorderStarted = false
-        lastUri           = null
-        recorderSurface   = null
+        return suspendCancellableCoroutine { cont ->
+            try {
+                val lockReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(previewSurface)
+                    set(CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    set(CaptureRequest.CONTROL_AF_TRIGGER,
+                        CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
+                }
+                currentSession.capture(lockReq.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            s: CameraCaptureSession,
+                            r: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                                ?.let { lockedFocusDistance = it }
+                            if (cont.isActive) cont.resume(lockedFocusDistance)
+                        }
+                        override fun onCaptureFailed(
+                            s: CameraCaptureSession,
+                            r: CaptureRequest,
+                            f: CaptureFailure
+                        ) {
+                            if (cont.isActive) cont.resume(lockedFocusDistance)
+                        }
+                    }, null)
+            } catch (e: Exception) {
+                if (cont.isActive) cont.resume(lockedFocusDistance)
+            }
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  Callback première frame
+    //
+    //  onCaptureStarted est déclenché par le driver dès que le capteur
+    //  commence à exposer la frame → moment le plus proche de la première
+    //  frame réellement encodée dans la vidéo.
+    //
+    //  System.nanoTime() est converti en LSL via lslOffset mesuré par
+    //  syncLslClock() → directement comparable à local_clock() Flask.
+    // ────────────────────────────────────────────────────────────────────────
+    private val firstFrameCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            timestamp: Long,
+            frameNumber: Long
+        ) {
+            if (!firstFrameCaptured && isRecorderStarted) {
+                firstFrameCaptured = true
+
+                val nanoNow  = System.nanoTime()
+                val lslNow   = nanoToLsl(nanoNow)  // ← même horloge que local_clock() Flask
+                lslCamStart  = lslNow
+
+                android.util.Log.d(
+                    "TAPSTRAP_LSL",
+                    "🎬 PREMIÈRE FRAME  t1_lsl=${"%.6f".format(lslNow)}" +
+                            "  offset=${"%.6f".format(lslOffset)}" +
+                            "  frame#$frameNumber"
+                )
+
+                sendFirstFrameTimestamp(lslNow)
+            }
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  Envoi HTTP du t1 à Flask (non bloquant)
+    // ────────────────────────────────────────────────────────────────────────
+    private fun sendFirstFrameTimestamp(lslTimestamp: Double) {
+        Thread {
+            try {
+                val body = okhttp3.FormBody.Builder()
+                    .add("lsl_cam_start", "%.9f".format(lslTimestamp))
+                    .build()
+                OkHttpClient().newCall(
+                    Request.Builder()
+                        .url("$serverUrl/api/cam_first_frame_ts")
+                        .post(body)
+                        .build()
+                ).execute().close()
+                android.util.Log.d("TAPSTRAP_LSL",
+                    "✓ first_frame_ts envoyé: ${"%.6f".format(lslTimestamp)}")
+            } catch (e: Exception) {
+                android.util.Log.e("TAPSTRAP_LSL",
+                    "✗ sendFirstFrameTs error: ${e.message}")
+                // lslCamStart est à jour localement → sera envoyé dans stopAndUpload()
+            }
+        }.start()
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  startRecording
+    // ────────────────────────────────────────────────────────────────────────
+    suspend fun startRecording(gestureName: String) {
+        if (cameraDevice == null) return
+
+        lockFocusAndWait()
+
+        isRecorderStarted  = false
+        firstFrameCaptured = false  // reset avant chaque enregistrement
+        lastUri            = null
+        recorderSurface    = null
+        lslCamStart        = 0.0   // sera écrasé par firstFrameCallback
+        lslCamStop         = 0.0
 
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
@@ -214,10 +385,7 @@ class SlowMoRecorder(
         }
         val uri = context.contentResolver.insert(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values
-        ) ?: run {
-            android.util.Log.e("TAPSTRAP", "MediaStore insert failed")
-            return
-        }
+        ) ?: return
         lastUri = uri
 
         try {
@@ -237,8 +405,6 @@ class SlowMoRecorder(
                 prepare()
             }
             recorderSurface = recorder!!.surface
-            android.util.Log.d("TAPSTRAP",
-                "MediaRecorder OK — ${currentFps}fps ${currentWidth}x${currentHeight}")
         } catch (e: Exception) {
             android.util.Log.e("TAPSTRAP", "MediaRecorder FAILED: ${e.message}")
             recorder = null
@@ -248,14 +414,12 @@ class SlowMoRecorder(
 
         session?.close()
         session = null
-
-        if (isHighSpeed) {
-            startHighSpeedSession()
-        } else {
-            startNormalSession()
-        }
+        if (isHighSpeed) startHighSpeedSession() else startNormalSession()
     }
 
+    // ────────────────────────────────────────────────────────────────────────
+    //  Session normale (≤ 60 fps)
+    // ────────────────────────────────────────────────────────────────────────
     private fun startNormalSession() {
         cameraDevice?.createCaptureSession(
             listOf(previewSurface, recorderSurface!!),
@@ -269,62 +433,53 @@ class SlowMoRecorder(
                             addTarget(previewSurface)
                             addTarget(recorderSurface!!)
                             set(CaptureRequest.CONTROL_AF_MODE,
-                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                CaptureRequest.CONTROL_AF_MODE_OFF)
+                            set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDistance)
                             set(CaptureRequest.CONTROL_AE_MODE,
                                 CaptureRequest.CONTROL_AE_MODE_ON)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                                 Range(currentFps, currentFps))
-                            // Dans startPreview() et dans startNormalSession() et startHighSpeedSession()
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                         }
-                        s.setRepeatingRequest(req.build(), null, null)
+                        // recorder.start() AVANT setRepeatingRequest pour que
+                        // onCaptureStarted corresponde à une frame réellement encodée
                         recorder!!.start()
                         isRecorderStarted = true
+                        s.setRepeatingRequest(req.build(), firstFrameCallback, null)
                         android.util.Log.d("TAPSTRAP", "Normal session started")
                     } catch (e: Exception) {
                         android.util.Log.e("TAPSTRAP", "Normal session failed: ${e.message}")
                         startPreview()
                     }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) {
-                    android.util.Log.e("TAPSTRAP", "Normal session config failed")
-                    startPreview()
-                }
+                override fun onConfigureFailed(s: CameraCaptureSession) { startPreview() }
             }, null
         )
     }
 
+    // ────────────────────────────────────────────────────────────────────────
+    //  Session high-speed (120 / 240 fps)
+    // ────────────────────────────────────────────────────────────────────────
     private fun startHighSpeedSession() {
         val maxExposureNs = 1_000_000_000L / currentFps
-
         val exposureNs: Long
         val isoFinal: Int
         val useManualExposure: Boolean
 
         when (isoMode) {
             "default" -> {
-                // Laisse le driver gérer — on met juste le FPS range
-                exposureNs = maxExposureNs
-                isoFinal   = 800  // valeur ignorée car on reste en AE auto
-                useManualExposure = false
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode DEFAUT — driver gère l'expo")
+                exposureNs = maxExposureNs; isoFinal = 800; useManualExposure = false
             }
             "auto" -> {
-                // Calcule depuis la preview
-                val ratio  = if (lastExposureTime > 0)
+                val ratio   = if (lastExposureTime > 0)
                     lastExposureTime.toFloat() / maxExposureNs else 4f
                 val isoBase = if (lastSensitivity > 0) lastSensitivity else 400
-                exposureNs = maxExposureNs
-                isoFinal   = (isoBase * ratio * 1.3f).toInt().coerceIn(100, 12800)
+                exposureNs        = maxExposureNs
+                isoFinal          = (isoBase * ratio * 1.3f).toInt().coerceIn(100, 12800)
                 useManualExposure = true
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode AUTO isoFinal=$isoFinal")
             }
             else -> {
-                // Manuel
-                exposureNs = maxExposureNs
-                isoFinal   = manualIso
-                useManualExposure = true
-                android.util.Log.d("TAPSTRAP_EXPO", "Mode MANUEL iso=$isoFinal")
+                exposureNs = maxExposureNs; isoFinal = manualIso; useManualExposure = true
             }
         }
 
@@ -334,7 +489,7 @@ class SlowMoRecorder(
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
                     try {
-                        val highSpeedSession = s as CameraConstrainedHighSpeedCaptureSession
+                        val hs  = s as CameraConstrainedHighSpeedCaptureSession
                         val req = cameraDevice!!.createCaptureRequest(
                             CameraDevice.TEMPLATE_RECORD
                         ).apply {
@@ -342,9 +497,11 @@ class SlowMoRecorder(
                             addTarget(recorderSurface!!)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                                 Range(currentFps, currentFps))
-
+                            set(CaptureRequest.CONTROL_AF_MODE,
+                                CaptureRequest.CONTROL_AF_MODE_OFF)
+                            set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDistance)
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
                             if (useManualExposure) {
-                                // Exposition manuelle
                                 set(CaptureRequest.CONTROL_AE_MODE,
                                     CaptureRequest.CONTROL_AE_MODE_OFF)
                                 set(CaptureRequest.CONTROL_MODE,
@@ -352,37 +509,41 @@ class SlowMoRecorder(
                                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
                                 set(CaptureRequest.SENSOR_SENSITIVITY, isoFinal)
                             } else {
-                                // Laisse le driver gérer
                                 set(CaptureRequest.CONTROL_AE_MODE,
                                     CaptureRequest.CONTROL_AE_MODE_ON)
                                 set(CaptureRequest.CONTROL_MODE,
                                     CaptureRequest.CONTROL_MODE_AUTO)
                             }
                         }
-                        val burstRequests = highSpeedSession.createHighSpeedRequestList(req.build())
-                        s.setRepeatingBurst(burstRequests, null, null)
+                        // recorder.start() AVANT setRepeatingBurst
                         recorder!!.start()
                         isRecorderStarted = true
-                        android.util.Log.d("TAPSTRAP", "HighSpeed OK ${currentFps}fps mode=$isoMode")
+                        s.setRepeatingBurst(
+                            hs.createHighSpeedRequestList(req.build()),
+                            firstFrameCallback,
+                            null
+                        )
+                        android.util.Log.d("TAPSTRAP", "HighSpeed OK ${currentFps}fps")
                     } catch (e: Exception) {
                         android.util.Log.e("TAPSTRAP", "HighSpeed failed: ${e.message}")
                         startPreview()
                     }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) {
-                    android.util.Log.e("TAPSTRAP", "HighSpeed config failed")
-                    startPreview()
-                }
+                override fun onConfigureFailed(s: CameraCaptureSession) { startPreview() }
             }, null
         )
     }
 
+    // ────────────────────────────────────────────────────────────────────────
+    //  stopAndUpload
+    // ────────────────────────────────────────────────────────────────────────
     suspend fun stopAndUpload(gestureName: String, rep: Int): Boolean {
         var waited = 0
-        while (!isRecorderStarted && waited < 2000) {
-            delay(100)
-            waited += 100
-        }
+        while (!isRecorderStarted && waited < 2000) { delay(100); waited += 100 }
+
+        // t4 : moment du stop converti en LSL (même horloge que Flask)
+        lslCamStop = nanoToLsl(System.nanoTime())
+        android.util.Log.d("TAPSTRAP_LSL", "t4 camStop=${"%.6f".format(lslCamStop)}")
 
         try { session?.stopRepeating() } catch (e: Exception) {}
         try { session?.close() } catch (e: Exception) {}
@@ -391,15 +552,14 @@ class SlowMoRecorder(
         if (isRecorderStarted) {
             try {
                 recorder?.stop()
-                android.util.Log.d("TAPSTRAP", "Stop OK")
             } catch (e: Exception) {
                 android.util.Log.e("TAPSTRAP", "stop error: ${e.message}")
             }
         }
 
         recorder?.release()
-        recorder        = null
-        recorderSurface = null
+        recorder          = null
+        recorderSurface   = null
         isRecorderStarted = false
 
         startPreview()
@@ -408,12 +568,13 @@ class SlowMoRecorder(
 
         return withContext(Dispatchers.IO) {
             try {
-                val stream   = context.contentResolver.openInputStream(uri) ?: return@withContext false
-                val bytes    = stream.readBytes()
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: return@withContext false
+                val bytes  = stream.readBytes()
                 stream.close()
 
                 val ts       = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val filename = "tapstrap_${gestureName}_rep${rep}_${currentFps}fps_${ts}.mp4"
+                val filename = "tapstrap_${gestureName}_rep${rep + 1}_${currentFps}fps_${ts}.mp4"
 
                 val body = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
@@ -422,18 +583,23 @@ class SlowMoRecorder(
                     .addFormDataPart("gesture", gestureName)
                     .addFormDataPart("rep", (rep + 1).toString())
                     .addFormDataPart("fps", currentFps.toString())
+                    // t1 = timestamp LSL de la première frame (même horloge que Flask)
+                    .addFormDataPart("lsl_cam_start", "%.9f".format(lslCamStart))
+                    // t4 = timestamp LSL du stop (même horloge que Flask)
+                    .addFormDataPart("lsl_cam_stop",  "%.9f".format(lslCamStop))
                     .build()
+
+                android.util.Log.d("TAPSTRAP_LSL",
+                    "upload t1=${"%.6f".format(lslCamStart)}" +
+                            "  t4=${"%.6f".format(lslCamStop)}")
 
                 val resp = OkHttpClient().newCall(
                     Request.Builder()
                         .url("$serverUrl/api/upload_video")
-                        .post(body)
-                        .build()
+                        .post(body).build()
                 ).execute()
 
-                val ok = resp.isSuccessful
-                android.util.Log.d("TAPSTRAP", "Upload: ${if (ok) "OK" else "FAILED ${resp.code}"}")
-                ok
+                resp.isSuccessful
             } catch (e: Exception) {
                 android.util.Log.e("TAPSTRAP", "Upload erreur: ${e.message}")
                 false
