@@ -24,6 +24,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var seekbarZoom: android.widget.SeekBar
     private lateinit var tvZoom: TextView
+
+    // ── Overlay flash blanc — affiché pendant 1 frame au signal START Flask ──
+    // Dans le layout XML : <View android:id="@+id/flash_overlay"
+    //   android:layout_width="match_parent" android:layout_height="match_parent"
+    //   android:background="#FFFFFF" android:visibility="gone" android:elevation="10dp"/>
+    private lateinit var flashOverlay: android.view.View
+
     private var isRecording  = false
     private var cameraReady  = false
     private var surfaceReady = false
@@ -31,7 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var zoomHideJob: Job? = null
 
     private val scope  = CoroutineScope(Dispatchers.Main)
-    private val server = "http://127.0.0.1:5000"
+    private val server = "http://192.168.1.100:5000"  // ← remplace par ton IP Flask
 
     // ────────────────────────────────────────────────────────────────────────
     //  Lifecycle
@@ -80,14 +87,15 @@ class MainActivity : AppCompatActivity() {
     //  UI
     // ────────────────────────────────────────────────────────────────────────
     private fun initUI() {
-        preview     = findViewById(R.id.preview)
-        btnRec      = findViewById(R.id.btn_record)
-        btnRotate   = findViewById(R.id.btn_rotate)
-        btnFps      = findViewById(R.id.btn_fps)
-        btnIso      = findViewById(R.id.btn_iso)
-        tvStatus    = findViewById(R.id.tv_status)
-        seekbarZoom = findViewById(R.id.seekbar_zoom)
-        tvZoom      = findViewById(R.id.tv_zoom)
+        preview      = findViewById(R.id.preview)
+        btnRec       = findViewById(R.id.btn_record)
+        btnRotate    = findViewById(R.id.btn_rotate)
+        btnFps       = findViewById(R.id.btn_fps)
+        btnIso       = findViewById(R.id.btn_iso)
+        tvStatus     = findViewById(R.id.tv_status)
+        seekbarZoom  = findViewById(R.id.seekbar_zoom)
+        tvZoom       = findViewById(R.id.tv_zoom)
+        flashOverlay = findViewById(R.id.flash_overlay)
 
         btnRotate.setOnClickListener {
             isLandscape = !isLandscape
@@ -134,21 +142,27 @@ class MainActivity : AppCompatActivity() {
                             holder.surface,
                             server
                         )
+                        // Passe la référence à l'overlay pour que SlowMoRecorder
+                        // puisse déclencher le flash depuis le signal Flask
+                        recorder!!.flashOverlayRef = flashOverlay
+                        recorder!!.mainScope       = scope
+
                         recorder!!.openCamera()
                         cameraReady = true
                         val maxFps  = recorder!!.availableFpsModes.maxOrNull() ?: 120
                         btnFps.text = "${maxFps}fps 1080p"
 
                         // ── Clock sync initial ───────────────────────────────
-                        // Mesure l'offset entre System.nanoTime() Android et
-                        // local_clock() Flask via 10 allers-retours HTTP.
-                        // Après ça, nanoToLsl() donne des timestamps
-                        // directement comparables à ceux du CSV LSL.
                         tvStatus.text = "Synchro horloge LSL..."
                         recorder!!.syncLslClock(samples = 10)
                         tvStatus.text = if (recorder!!.lslSynced)
                             "LSL sync OK (offset=${"%.3f".format(recorder!!.lslOffset)}s)"
                         else "LSL sync FAILED — vérifie Flask"
+
+                        // ── Serveur flash (port 5001) ────────────────────────
+                        // Écoute les commandes flash envoyées par Flask au moment exact du START.
+                        // Flask connaît t2 précisément → déclenche le flash sans jitter de poll.
+                        recorder!!.startFlashServer()
 
                         // Lance le polling Flask + resync périodique
                         launch { pollServerState() }
@@ -176,9 +190,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    //  Resync LSL périodique
-    //  Toutes les 30 secondes pour compenser la dérive d'horloge Android/PC.
-    //  On ne re-sync pas pendant un enregistrement pour ne pas perturber.
+    //  Resync LSL périodique — toutes les 30s hors enregistrement
     // ────────────────────────────────────────────────────────────────────────
     private suspend fun periodicLslSync() {
         while (true) {
@@ -191,7 +203,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    //  Polling Flask
+    //  Polling Flask — détecte les changements de phase
     // ────────────────────────────────────────────────────────────────────────
     private suspend fun pollServerState() {
         var wasRecording   = false
@@ -230,10 +242,9 @@ class MainActivity : AppCompatActivity() {
                     startedGesture = gesture
                     startedRep     = rep
                     btnRec.text    = "Stop"
-
-                    // startRecording() n'a plus besoin de lslStart :
-                    // le vrai t1 est capturé dans firstFrameCallback
-                    // avec nanoToLsl() → même horloge que Flask
+                    // La caméra démarre pendant le countdown.
+                    // Le flash blanc sera déclenché par Flask via /flash (port 5001)
+                    // au moment EXACT du START — pas ici, pas avec le jitter du poll.
                     scope.launch { recorder!!.startRecording(startedGesture) }
                     android.util.Log.d("TAPSTRAP_LSL",
                         "START: $startedGesture rep${startedRep + 1}" +
@@ -241,7 +252,7 @@ class MainActivity : AppCompatActivity() {
 
                 } else if (phase == "ready" && wasRecording) {
                     wasRecording = false
-                    delay(500)  // laisse firstFrameCallback finir son HTTP si besoin
+                    delay(500)
                     val ok = recorder!!.stopAndUpload(startedGesture, startedRep)
                     isRecording   = false
                     btnRec.text   = "Rec"

@@ -10,11 +10,17 @@
         android:layout_weight="1"
         android:layout_height="0dp"
         android:background="#000000">
-
+        <View
+            android:id="@+id/flash_overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#FFFFFF"
+            android:visibility="gone"
+            android:elevation="10dp" />
         <SurfaceView
             android:id="@+id/preview"
-            android:layout_width="1280dp"
-            android:layout_height="720dp"
+            android:layout_width="1920dp"
+            android:layout_height="1080dp"
             android:layout_gravity="center"/>
 
         <!-- Overlay zoom affiché temporairement -->
